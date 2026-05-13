@@ -14,6 +14,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using static System.Windows.Forms.VisualStyles.VisualStyleElement;
 
 namespace ModHearth
@@ -25,8 +26,8 @@ namespace ModHearth
     public class ModHearthConfig
     {
         // Path to DF.exe
-        public string DFEXEPath { get; set; }
-        public string DFFolderPath => Path.GetDirectoryName(DFEXEPath);
+        public string DFEXEPath { get; set; } = "";
+        public string DFFolderPath => Path.GetDirectoryName(DFEXEPath) ?? "";
         public string ModsPath => Path.Combine(DFFolderPath, "Mods");
 
         // Should this be in lightmode?
@@ -105,6 +106,25 @@ namespace ModHearth
 
         // The file config for this class.
         private ModHearthConfig config;
+
+        private sealed class DwarfFortressInstallCandidate
+        {
+            public string ExePath { get; }
+            public string FolderPath { get; }
+            public bool HasDfHack { get; }
+
+            public DwarfFortressInstallCandidate(string exePath)
+            {
+                ExePath = exePath;
+                FolderPath = Path.GetDirectoryName(exePath) ?? "";
+                HasDfHack = HasDfHackLauncher(FolderPath);
+            }
+
+            public override string ToString()
+            {
+                return HasDfHack ? $"{FolderPath} (DFHack detected)" : FolderPath;
+            }
+        }
 
         // Paths.
         private static readonly string configPath = "config.json";
@@ -208,6 +228,17 @@ namespace ModHearth
 
             // Load raw memory data string, and parse it with regex
             string RawModData = LoadModMemoryData();
+            string rawOutputPath = Path.Combine(AppContext.BaseDirectory, "dfhack_raw_mod_output.txt");
+            File.WriteAllText(rawOutputPath, RawModData);
+            Console.WriteLine("--- RAW DFHACK MOD OUTPUT START ---");
+            Console.WriteLine(RawModData);
+            Console.WriteLine("--- RAW DFHACK MOD OUTPUT END ---");
+
+            if (RawModData.StartsWith("ERROR:"))
+            {
+                Console.WriteLine("DFHack mod data load failed. No mods were loaded.");
+                return modData;
+            }
 
             if (RawModData.StartsWith('0'))
             {
@@ -232,11 +263,52 @@ namespace ModHearth
             foreach (string simpleModDataPair in singleModDataPairs)
             {
                 // Split into headers and non headers. Deserialize headers into dict.
-                string[] pairArr = simpleModDataPair.Split("===");
+                string[] pairArr = simpleModDataPair.Split(new[] { "===" }, 2, StringSplitOptions.None);
+                if (pairArr.Length < 2)
+                {
+                    Console.WriteLine("Warning: malformed DFHack mod data chunk is missing the expected '===' separator.");
+                    Console.WriteLine("Malformed chunk:");
+                    Console.WriteLine(simpleModDataPair);
+                    continue;
+                }
+
                 string[] nonHeaders = pairArr[0].Split('|');
-                Dictionary<string, string> headers = JsonSerializer.Deserialize<Dictionary<string, string>>(pairArr[1]);
+                Dictionary<string, string> headers;
+                try
+                {
+                    headers = JsonSerializer.Deserialize<Dictionary<string, string>>(pairArr[1]);
+                }
+                catch (JsonException ex)
+                {
+                    Console.WriteLine("Warning: failed to deserialize DFHack mod header JSON.");
+                    Console.WriteLine("JSON:");
+                    Console.WriteLine(pairArr[1]);
+                    Console.WriteLine("Chunk:");
+                    Console.WriteLine(simpleModDataPair);
+                    Console.WriteLine("Error: " + ex.Message);
+                    continue;
+                }
+
+                if (headers == null)
+                {
+                    Console.WriteLine("Warning: DFHack mod header JSON deserialized to null.");
+                    Console.WriteLine("Chunk:");
+                    Console.WriteLine(simpleModDataPair);
+                    continue;
+                }
+
+                ApplyNonHeaderFallbackFields(headers, nonHeaders);
+
                 modData.Add(headers);
-                Console.WriteLine("   Mod Found: " + headers["name"]);
+                Console.WriteLine("   Mod Found: " + headers.GetValueOrDefault("name", "(unknown)"));
+                if (IsDebugTargetMod(headers))
+                {
+                    Console.WriteLine("   Metadata debug for " + headers.GetValueOrDefault("id", "(unknown)") + ":");
+                    foreach (KeyValuePair<string, string> entry in headers.OrderBy(entry => entry.Key))
+                    {
+                        Console.WriteLine($"      {entry.Key}: {entry.Value}");
+                    }
+                }
 
                 // To see which headers there are to choose from.
                 //foreach (string k in headers.Keys)
@@ -244,25 +316,99 @@ namespace ModHearth
 
             }
 
+            WriteModMetadataDebugFile(modData);
+
             return modData;
+        }
+
+        private bool IsDebugTargetMod(Dictionary<string, string> headers)
+        {
+            string id = headers.GetValueOrDefault("id", "");
+            string name = headers.GetValueOrDefault("name", "");
+            return id.Contains("advanced_botanical_orchards", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("advanced botanical orchards", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void WriteModMetadataDebugFile(HashSet<Dictionary<string, string>> modData)
+        {
+            try
+            {
+                StringBuilder debugText = new StringBuilder();
+                foreach (Dictionary<string, string> mod in modData.OrderBy(mod => mod.GetValueOrDefault("id", ""), StringComparer.OrdinalIgnoreCase))
+                {
+                    debugText.AppendLine("[" + mod.GetValueOrDefault("id", "(unknown)") + "] " + mod.GetValueOrDefault("name", "(unknown)"));
+                    foreach (KeyValuePair<string, string> entry in mod.OrderBy(entry => entry.Key))
+                    {
+                        string value = entry.Value ?? "";
+                        if (value.Length > 2000)
+                        {
+                            value = value.Substring(0, 2000) + "...";
+                        }
+
+                        debugText.AppendLine(entry.Key + ": " + value);
+                    }
+
+                    debugText.AppendLine();
+                }
+
+                File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "dfhack_mod_metadata_debug.txt"), debugText.ToString());
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is DirectoryNotFoundException)
+            {
+                Console.WriteLine("Warning: unable to write DFHack metadata debug file: " + ex.Message);
+            }
+        }
+
+        private void ApplyNonHeaderFallbackFields(Dictionary<string, string> headers, string[] nonHeaders)
+        {
+            if (nonHeaders.Length > 0)
+                headers.TryAdd("name", nonHeaders[0]);
+            if (nonHeaders.Length > 1)
+                headers.TryAdd("displayed_version", nonHeaders[1]);
+            if (nonHeaders.Length > 2)
+                headers.TryAdd("id", nonHeaders[2]);
+            if (nonHeaders.Length > 3)
+            {
+                headers.TryAdd("earliest_compatible_numeric_version", nonHeaders[3]);
+                headers.TryAdd("earliest_compat_numeric_version", nonHeaders[3]);
+            }
+            if (nonHeaders.Length > 4)
+                headers.TryAdd("numeric_version", nonHeaders[4]);
+            if (nonHeaders.Length > 5)
+                headers.TryAdd("src_dir", nonHeaders[5]);
+
+            headers.TryAdd("numeric_version", "1");
+            headers.TryAdd("displayed_version", headers.GetValueOrDefault("numeric_version", "1"));
+            headers.TryAdd("earliest_compatible_numeric_version", headers.GetValueOrDefault("numeric_version", "1"));
+            headers.TryAdd("earliest_compatible_displayed_version", headers.GetValueOrDefault("displayed_version", "1"));
+            headers.TryAdd("id", "(unknown)");
+            headers.TryAdd("name", headers.GetValueOrDefault("id", "(unknown)"));
+            headers.TryAdd("description", "");
+            headers.TryAdd("author", "");
+            headers.TryAdd("src_dir", "");
+            headers.TryAdd("steam_file_id", "0");
+            headers.TryAdd("steam_title", "");
+            headers.TryAdd("steam_description", "");
         }
 
         // Use dfhack-run.exe and lua to get raw mod data.
         private string LoadModMemoryData()
         {
             // Get path to lua script.
-            string luaPath = Path.Combine(Environment.CurrentDirectory, "GetModMemoryData.lua");
+            string luaPath = Path.Combine(AppContext.BaseDirectory, "GetModMemoryData.lua");
+            Console.WriteLine("Using GetModMemoryData.lua: " + luaPath);
+            if (!File.Exists(luaPath))
+            {
+                throw new FileNotFoundException(
+                    "Could not find GetModMemoryData.lua beside the ModHearth executable. " +
+                    "The Lua script is intentionally loaded from the app base directory to avoid stale scripts from old release folders.\n" +
+                    "Expected path:\n" +
+                    luaPath,
+                    luaPath);
+            }
 
             // Set up dfhack process.
-            ProcessStartInfo processStartInfo = new ProcessStartInfo
-            {
-                FileName = Path.Combine(config.DFFolderPath, "dfhack-run.exe"),
-                WorkingDirectory = config.DFFolderPath,
-                Arguments = $"lua -f \"{luaPath}\"",
-                RedirectStandardOutput = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
+            ProcessStartInfo processStartInfo = CreateDfHackProcessStartInfo(luaPath);
 
             // Start dfhack process.
             Process process = new Process
@@ -280,6 +426,46 @@ namespace ModHearth
             //Console.WriteLine("output:\n" + output);
 
             return output;
+        }
+
+        private ProcessStartInfo CreateDfHackProcessStartInfo(string luaPath)
+        {
+            // Older DFHack installs place dfhack-run.exe in the DF root; current installs can put it under hack.
+            // Check both layouts and use hack as the working directory when running the nested executable.
+            string rootDfHackRunPath = Path.Combine(config.DFFolderPath, "dfhack-run.exe");
+            if (File.Exists(rootDfHackRunPath))
+            {
+                return new ProcessStartInfo
+                {
+                    FileName = rootDfHackRunPath,
+                    WorkingDirectory = config.DFFolderPath,
+                    Arguments = $"lua -f \"{luaPath}\"",
+                    RedirectStandardOutput = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+            }
+
+            string hackFolderPath = Path.Combine(config.DFFolderPath, "hack");
+            string hackDfHackRunPath = Path.Combine(hackFolderPath, "dfhack-run.exe");
+            if (File.Exists(hackDfHackRunPath))
+            {
+                return new ProcessStartInfo
+                {
+                    FileName = hackDfHackRunPath,
+                    WorkingDirectory = hackFolderPath,
+                    Arguments = $"lua -f \"{luaPath}\"",
+                    RedirectStandardOutput = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+            }
+
+            throw new FileNotFoundException(
+                "Could not find DFHack launcher. Checked these locations:\n" +
+                $"{rootDfHackRunPath}\n" +
+                $"{hackDfHackRunPath}\n\n" +
+                "Please verify your Dwarf Fortress folder and DFHack installation.");
         }
 
         // Check if DF is running.
@@ -528,54 +714,89 @@ namespace ModHearth
             }
         }
 
-        // Generated a vanilla modlist using manually generated mod ID list.
-        public List<DFHMod> GenerateVanillaModlist()
+        private static readonly List<string> vanillaModIDList = new List<string>()
+            {
+                "vanilla_text",
+                "vanilla_languages",
+                "vanilla_descriptors",
+                "vanilla_materials",
+                "vanilla_environment",
+                "vanilla_plants",
+                "vanilla_items",
+                "vanilla_buildings",
+                "vanilla_bodies",
+                "vanilla_creatures",
+                "vanilla_entities",
+                "vanilla_reactions",
+                "vanilla_interactions",
+                "vanilla_descriptors_graphics",
+                "vanilla_plants_graphics",
+                "vanilla_items_graphics",
+                "vanilla_buildings_graphics",
+                "vanilla_creatures_graphics",
+                "vanilla_world_map",
+                "vanilla_interface",
+                "vanilla_music",
+            };
+
+        public bool TryGenerateVanillaModlist(out List<DFHMod> vanillaList, out List<string> missingIds)
         {
-            // Manually made vanilla modlist.
-            List<string> vanillaModIDList = new List<string>()
-                {
-                    "vanilla_text",
-                    "vanilla_languages",
-                    "vanilla_descriptors",
-                    "vanilla_materials",
-                    "vanilla_environment",
-                    "vanilla_plants",
-                    "vanilla_items",
-                    "vanilla_buildings",
-                    "vanilla_bodies",
-                    "vanilla_creatures",
-                    "vanilla_entities",
-                    "vanilla_reactions",
-                    "vanilla_interactions",
-                    "vanilla_descriptors_graphics",
-                    "vanilla_plants_graphics",
-                    "vanilla_items_graphics",
-                    "vanilla_buildings_graphics",
-                    "vanilla_creatures_graphics",
-                    "vanilla_world_map",
-                    "vanilla_interface",
-                    "vanilla_music",
-                };
+            vanillaList = new List<DFHMod>();
+            missingIds = new List<string>();
+
+            if (modPool == null || modPool.Count == 0)
+            {
+                missingIds.AddRange(vanillaModIDList);
+                Console.WriteLine("Warning: cannot generate the default vanilla modlist because mod data was not loaded.");
+                Console.WriteLine("Missing vanilla mod IDs: " + string.Join(", ", missingIds));
+                return false;
+            }
 
             // Get all mods that are probably vanilla.
-            Dictionary<string, DFHMod> vanillaPool = new Dictionary<string, DFHMod>();
+            Dictionary<string, DFHMod> vanillaPool = new Dictionary<string, DFHMod>(StringComparer.OrdinalIgnoreCase);
             foreach (DFHMod dfm in modPool)
             {
                 if (dfm.id.ToLower().Contains("vanilla"))
                 {
-                    vanillaPool.Add(dfm.id, dfm);
+                    vanillaPool.TryAdd(dfm.id, dfm);
                     Console.WriteLine("added mod with id " +  dfm.id);
                 }
             }
 
             // Load vanilla mods into pack.
-            List<DFHMod> vanillaList = new List<DFHMod>();
             for (int i = 0; i < vanillaModIDList.Count; i++)
             {
                 Console.WriteLine("looking for mod with id " + vanillaModIDList[i]);
-                vanillaList.Add(vanillaPool[vanillaModIDList[i]]);
+                if (vanillaPool.TryGetValue(vanillaModIDList[i], out DFHMod vanillaMod))
+                {
+                    vanillaList.Add(vanillaMod);
+                }
+                else
+                {
+                    missingIds.Add(vanillaModIDList[i]);
+                }
             }
 
+            if (missingIds.Count > 0)
+            {
+                vanillaList.Clear();
+                Console.WriteLine("Warning: cannot generate the default vanilla modlist because required vanilla mods are missing.");
+                Console.WriteLine("Missing vanilla mod IDs: " + string.Join(", ", missingIds));
+                return false;
+            }
+
+            return true;
+        }
+
+        // Generated a vanilla modlist using manually generated mod ID list.
+        public List<DFHMod> GenerateVanillaModlist()
+        {
+            if (TryGenerateVanillaModlist(out List<DFHMod> vanillaList, out _))
+            {
+                return vanillaList;
+            }
+
+            // Return a safe empty list instead of throwing when DFHack/Lua failed to load mod data.
             return vanillaList;
         }
 
@@ -600,8 +821,22 @@ namespace ModHearth
             if (config == null)
                 config = new ModHearthConfig();
 
-            // If it's missing the path to dwarf fortress executable, get the path.
-            if (String.IsNullOrEmpty(config.DFEXEPath))
+            if (IsValidDwarfFortressExecutable(config.DFEXEPath))
+            {
+                Console.WriteLine("Using configured DF path: " + config.DFEXEPath);
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(config.DFEXEPath))
+            {
+                Console.WriteLine("Configured DF path is invalid: " + config.DFEXEPath);
+            }
+
+            if (TryAutoDetectDwarfFortress(out string detectedPath))
+            {
+                config.DFEXEPath = detectedPath;
+            }
+            else
             {
                 Console.WriteLine("Config file missing DF path.");
                 string newPath = "";
@@ -614,6 +849,275 @@ namespace ModHearth
 
             // Save the fixed config file.
             SaveConfigFile();
+        }
+
+        private static bool IsValidDwarfFortressExecutable(string? exePath)
+        {
+            if (string.IsNullOrWhiteSpace(exePath))
+            {
+                return false;
+            }
+
+            string folderPath = Path.GetDirectoryName(exePath) ?? "";
+            return File.Exists(exePath)
+                && Path.GetFileName(exePath).Equals("Dwarf Fortress.exe", StringComparison.OrdinalIgnoreCase)
+                && Directory.Exists(folderPath)
+                && Directory.Exists(Path.Combine(folderPath, "data"));
+        }
+
+        private bool TryAutoDetectDwarfFortress(out string detectedPath)
+        {
+            detectedPath = "";
+            List<DwarfFortressInstallCandidate> candidates = FindSteamDwarfFortressCandidates();
+            if (candidates.Count == 0)
+            {
+                Console.WriteLine("No Steam Dwarf Fortress install found automatically.");
+                return false;
+            }
+
+            if (candidates.Count == 1)
+            {
+                detectedPath = candidates[0].ExePath;
+                Console.WriteLine("Automatically detected Dwarf Fortress: " + detectedPath);
+                return true;
+            }
+
+            detectedPath = ChooseDwarfFortressCandidate(candidates);
+            return !string.IsNullOrEmpty(detectedPath);
+        }
+
+        private static List<DwarfFortressInstallCandidate> FindSteamDwarfFortressCandidates()
+        {
+            List<DwarfFortressInstallCandidate> candidates = new List<DwarfFortressInstallCandidate>();
+            foreach (string libraryPath in GetSteamLibraryPaths())
+            {
+                string exePath = Path.Combine(libraryPath, "steamapps", "common", "Dwarf Fortress", "Dwarf Fortress.exe");
+                if (!IsValidDwarfFortressExecutable(exePath))
+                {
+                    continue;
+                }
+
+                if (!candidates.Any(candidate => candidate.ExePath.Equals(exePath, StringComparison.OrdinalIgnoreCase)))
+                {
+                    candidates.Add(new DwarfFortressInstallCandidate(exePath));
+                }
+            }
+
+            return candidates
+                .OrderByDescending(candidate => candidate.HasDfHack)
+                .ThenBy(candidate => candidate.FolderPath, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        private static List<string> GetSteamLibraryPaths()
+        {
+            HashSet<string> steamRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string steamRoot in GetSteamInstallPaths())
+            {
+                AddExistingDirectory(steamRoots, steamRoot);
+            }
+
+            HashSet<string> libraryPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string steamRoot in steamRoots)
+            {
+                AddExistingDirectory(libraryPaths, steamRoot);
+                foreach (string libraryPath in ReadSteamLibraryFolders(steamRoot))
+                {
+                    AddExistingDirectory(libraryPaths, libraryPath);
+                }
+            }
+
+            return libraryPaths.ToList();
+        }
+
+        private static IEnumerable<string> GetSteamInstallPaths()
+        {
+            foreach (string registryPath in ReadSteamInstallPathsFromRegistry())
+            {
+                yield return registryPath;
+            }
+
+            string programFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            if (!string.IsNullOrWhiteSpace(programFilesX86))
+            {
+                yield return Path.Combine(programFilesX86, "Steam");
+            }
+
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            if (!string.IsNullOrWhiteSpace(programFiles))
+            {
+                yield return Path.Combine(programFiles, "Steam");
+            }
+        }
+
+        private static IEnumerable<string> ReadSteamInstallPathsFromRegistry()
+        {
+            string[] subKeyNames =
+            {
+                @"Software\Valve\Steam",
+                @"Software\WOW6432Node\Valve\Steam",
+            };
+
+            foreach (string subKeyName in subKeyNames)
+            {
+                foreach (RegistryKey baseKey in new[] { Registry.CurrentUser, Registry.LocalMachine })
+                {
+                    using RegistryKey? steamKey = OpenRegistryKeySafely(baseKey, subKeyName);
+                    if (steamKey == null)
+                    {
+                        continue;
+                    }
+
+                    foreach (string valueName in new[] { "SteamPath", "InstallPath" })
+                    {
+                        if (steamKey.GetValue(valueName) is string steamPath && !string.IsNullOrWhiteSpace(steamPath))
+                        {
+                            yield return NormalizeDirectoryPath(steamPath);
+                        }
+                    }
+                }
+            }
+        }
+
+        private static RegistryKey? OpenRegistryKeySafely(RegistryKey baseKey, string subKeyName)
+        {
+            try
+            {
+                return baseKey.OpenSubKey(subKeyName);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Warning: unable to read Steam registry key {subKeyName}: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static IEnumerable<string> ReadSteamLibraryFolders(string steamRoot)
+        {
+            string libraryFoldersPath = Path.Combine(steamRoot, "steamapps", "libraryfolders.vdf");
+            if (!File.Exists(libraryFoldersPath))
+            {
+                yield break;
+            }
+
+            string vdfContent;
+            try
+            {
+                vdfContent = File.ReadAllText(libraryFoldersPath);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                Console.WriteLine($"Warning: unable to read Steam library list {libraryFoldersPath}: {ex.Message}");
+                yield break;
+            }
+
+            foreach (Match match in Regex.Matches(vdfContent, @"""path""\s+""(?<path>[^""]+)"""))
+            {
+                yield return NormalizeDirectoryPath(match.Groups["path"].Value);
+            }
+
+            foreach (Match match in Regex.Matches(vdfContent, @"^\s*""\d+""\s+""(?<path>(?:[A-Za-z]:|\\\\)[^""]+)""", RegexOptions.Multiline))
+            {
+                yield return NormalizeDirectoryPath(match.Groups["path"].Value);
+            }
+        }
+
+        private static void AddExistingDirectory(HashSet<string> paths, string path)
+        {
+            string normalizedPath = NormalizeDirectoryPath(path);
+            if (!string.IsNullOrWhiteSpace(normalizedPath) && Directory.Exists(normalizedPath))
+            {
+                paths.Add(normalizedPath);
+            }
+        }
+
+        private static string NormalizeDirectoryPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return "";
+            }
+
+            string normalized = path.Trim().Replace("\\\\", "\\").Replace('/', Path.DirectorySeparatorChar);
+            normalized = normalized.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            try
+            {
+                return Path.GetFullPath(normalized);
+            }
+            catch
+            {
+                return normalized;
+            }
+        }
+
+        private static bool HasDfHackLauncher(string folderPath)
+        {
+            return File.Exists(Path.Combine(folderPath, "dfhack-run.exe"))
+                || File.Exists(Path.Combine(folderPath, "hack", "dfhack-run.exe"));
+        }
+
+        private string ChooseDwarfFortressCandidate(List<DwarfFortressInstallCandidate> candidates)
+        {
+            using Form chooser = new Form();
+            chooser.Text = "Dwarf Fortress install";
+            chooser.StartPosition = FormStartPosition.CenterParent;
+            chooser.FormBorderStyle = FormBorderStyle.FixedDialog;
+            chooser.MinimizeBox = false;
+            chooser.MaximizeBox = false;
+            chooser.ClientSize = new Size(720, 260);
+
+            Label label = new Label
+            {
+                AutoSize = false,
+                Text = "Multiple Steam Dwarf Fortress installs were found. Choose one, or cancel to select manually.",
+                Location = new Point(12, 12),
+                Size = new Size(696, 36),
+            };
+
+            ListBox listBox = new ListBox
+            {
+                Location = new Point(12, 54),
+                Size = new Size(696, 150),
+                HorizontalScrollbar = true,
+            };
+            foreach (DwarfFortressInstallCandidate candidate in candidates)
+            {
+                listBox.Items.Add(candidate);
+            }
+            listBox.SelectedIndex = 0;
+
+            System.Windows.Forms.Button okButton = new System.Windows.Forms.Button
+            {
+                Text = "Use Selected",
+                DialogResult = DialogResult.OK,
+                Location = new Point(480, 218),
+                Size = new Size(105, 28),
+            };
+
+            System.Windows.Forms.Button cancelButton = new System.Windows.Forms.Button
+            {
+                Text = "Manual...",
+                DialogResult = DialogResult.Cancel,
+                Location = new Point(603, 218),
+                Size = new Size(105, 28),
+            };
+
+            chooser.Controls.Add(label);
+            chooser.Controls.Add(listBox);
+            chooser.Controls.Add(okButton);
+            chooser.Controls.Add(cancelButton);
+            chooser.AcceptButton = okButton;
+            chooser.CancelButton = cancelButton;
+
+            if (chooser.ShowDialog(MainForm.instance) == DialogResult.OK && listBox.SelectedItem is DwarfFortressInstallCandidate selected)
+            {
+                Console.WriteLine("Selected detected Dwarf Fortress: " + selected.ExePath);
+                return selected.ExePath;
+            }
+
+            Console.WriteLine("Automatic detection skipped; falling back to manual DF path selection.");
+            return "";
         }
 
         // Destroy the config file, to be remade.

@@ -144,7 +144,8 @@ namespace ModHearth
 
             this.BackColor = style.formColor;
             modTitleLabel.ForeColor = style.textColor;
-            modDescriptionLabel.ForeColor = style.textColor;
+            modDetailsTextBox.ForeColor = style.textColor;
+            modDetailsTextBox.BackColor = style.formColor;
 
             leftModlistPanel.BackColor = style.modRefPanelColor;
             rightModlistPanel.BackColor = style.modRefPanelColor;
@@ -166,6 +167,15 @@ namespace ModHearth
             // Do one problem find and refresh.
             manager.FindModlistProblems();
             RefreshModlistPanels();
+
+            // DFHack/Lua compatibility failures can legitimately leave both mod panels empty.
+            // Keep the UI alive so the console/raw-output diagnostics remain visible.
+            if (manager.modPool.Count == 0)
+            {
+                Console.WriteLine("No mods loaded. Skipping initial mod selection; check DFHack raw output diagnostics for the underlying error.");
+                modDetailsTextBox.Text = "No mod selected.";
+                return;
+            }
 
             // Select a random mod to be the shown one.
             long selectedModIndex = DateTime.Now.Ticks % manager.modPool.Count;
@@ -307,8 +317,16 @@ namespace ModHearth
         // Given a modreference, set the image and description to show it's info.
         public void ChangeModInfoDisplay(ModReference modref)
         {
+            if (modref == null)
+            {
+                modTitleLabel.Text = "";
+                modDetailsTextBox.Text = BuildModDetailsText(modref);
+                SetModPictureBoxImage(Resource1.DFIcon);
+                return;
+            }
+
             modTitleLabel.Text = modref.name;
-            modDescriptionLabel.Text = modref.description;
+            modDetailsTextBox.Text = BuildModDetailsText(modref);
 
             string previewPath = Path.Combine(modref.path, "preview.png");
             if (File.Exists(previewPath))
@@ -326,6 +344,51 @@ namespace ModHearth
                 SetModPictureBoxImage(Resource1.DFIcon);
             }
 
+        }
+
+        private string BuildModDetailsText(ModReference? modref)
+        {
+            if (modref == null)
+                return "No mod selected.";
+
+            string version = string.IsNullOrWhiteSpace(modref.DisplayedVersion) ? modref.NumericVersion : modref.DisplayedVersion;
+            string author = string.IsNullOrWhiteSpace(modref.Author) ? "(unknown)" : modref.Author;
+            string earliestCompatibleVersion = string.IsNullOrWhiteSpace(modref.earliestCompatibleDisplayedVersion)
+                ? modref.earliestCompatibleNumericVersion
+                : modref.earliestCompatibleDisplayedVersion;
+            string sourcePath = string.IsNullOrWhiteSpace(modref.SourcePath) ? "(unknown)" : modref.SourcePath;
+            string infoFile = modref.InfoFileFound ? modref.InfoFilePath : "not found";
+            string description = string.IsNullOrWhiteSpace(modref.Description) ? "(none)" : modref.Description;
+            string tags = modref.Tags.Count == 0 ? "(none)" : string.Join(", ", modref.Tags);
+            string warning = string.IsNullOrWhiteSpace(modref.MetadataWarning) ? "(none)" : modref.MetadataWarning;
+            List<string> loadOrderLines = new List<string>();
+            loadOrderLines.AddRange(modref.MustBeAfter.Select(modId => $"Must be after {modId}"));
+            loadOrderLines.AddRange(modref.MustBeBefore.Select(modId => $"Must be before {modId}"));
+            loadOrderLines.AddRange(modref.Conflicts.Select(modId => $"Conflicts with {modId}"));
+            string loadOrderText = loadOrderLines.Count == 0 ? "(none)" : string.Join(Environment.NewLine, loadOrderLines);
+
+            StringBuilder details = new StringBuilder();
+            details.AppendLine($"Name: {modref.DisplayName}");
+            details.AppendLine($"ID: {modref.ModId}");
+            details.AppendLine($"Version: {version}");
+            details.AppendLine($"Author: {author}");
+            details.AppendLine($"Earliest compatible version: {earliestCompatibleVersion}");
+            details.AppendLine($"Source: {sourcePath}");
+            details.AppendLine($"Info file: {infoFile}");
+            details.AppendLine();
+            details.AppendLine("Description:");
+            details.AppendLine(description);
+            details.AppendLine();
+            details.AppendLine("Load order / requirements:");
+            details.AppendLine(loadOrderText);
+            details.AppendLine();
+            details.AppendLine("Tags:");
+            details.AppendLine(tags);
+            details.AppendLine();
+            details.AppendLine("Warnings:");
+            details.AppendLine(warning);
+
+            return details.ToString();
         }
 
         // Given a double clicked modref, do a transfer to the last index.
@@ -397,7 +460,7 @@ namespace ModHearth
             renameListButton.Enabled = !changesMade;
             importButton.Enabled = !changesMade;
             exportButton.Enabled = !changesMade;
-            newListButton.Enabled = !changesMade;
+            newListButton.Enabled = !changesMade && manager.modPool.Count > 0;
         }
 
         // Tell both modlistPanels to update which modreferencePanels are visible based on lists from manager.
@@ -581,13 +644,27 @@ namespace ModHearth
         // Creates a new modpack. This can only be pressed when no unsaved changes. 
         private void newPackButton_Click(object sender, EventArgs e)
         {
+            if (!manager.TryGenerateVanillaModlist(out List<DFHMod> vanillaModlist, out List<string> missingVanillaIds))
+            {
+                string message = "Cannot create the default vanilla modlist because mod data was not loaded. Check DFHack/Lua diagnostics.";
+                if (manager.modPool.Count > 0 && missingVanillaIds.Count > 0)
+                {
+                    message = "Cannot create the default vanilla modlist because required vanilla mods are missing.\n\nMissing IDs:\n" +
+                        string.Join("\n", missingVanillaIds);
+                }
+
+                Console.WriteLine(message);
+                MessageBox.Show(message, "Mod data unavailable", MessageBoxButtons.OK);
+                return;
+            }
+
             // Ask the user for a name.
             string newName = Interaction.InputBox("Please enter a name for the new modpack", "New Modpack Name", "");
             if (string.IsNullOrEmpty(newName))
                 return;
 
             // Create a new modpack.
-            DFHModpack newPack = new DFHModpack(false, manager.GenerateVanillaModlist(), newName);
+            DFHModpack newPack = new DFHModpack(false, vanillaModlist, newName);
 
             // Register the modpack.
             RegisterNewModpack(newPack);

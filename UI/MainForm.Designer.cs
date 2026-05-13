@@ -56,7 +56,7 @@ namespace ModHearth
             saveButton = new Button();
             modInfoPanel = new TableLayoutPanel();
             modTitleLabel = new Label();
-            modDescriptionLabel = new Label();
+            modDetailsTextBox = new TextBox();
             modPictureBox = new PictureBox();
             modlistColumnTableLayout.SuspendLayout();
             rightSearchPanel.SuspendLayout();
@@ -332,7 +332,7 @@ namespace ModHearth
             modInfoPanel.ColumnCount = 1;
             modInfoPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             modInfoPanel.Controls.Add(modTitleLabel, 0, 0);
-            modInfoPanel.Controls.Add(modDescriptionLabel, 0, 2);
+            modInfoPanel.Controls.Add(modDetailsTextBox, 0, 2);
             modInfoPanel.Controls.Add(modPictureBox, 0, 1);
             modInfoPanel.Location = new Point(3, 3);
             modInfoPanel.Name = "modInfoPanel";
@@ -352,14 +352,20 @@ namespace ModHearth
             modTitleLabel.Size = new Size(500, 42);
             modTitleLabel.TabIndex = 0;
             // 
-            // modDescriptionLabel
+            // modDetailsTextBox
             // 
-            modDescriptionLabel.Dock = DockStyle.Fill;
-            modDescriptionLabel.Font = new Font("Segoe UI", 12F, FontStyle.Regular, GraphicsUnit.Point);
-            modDescriptionLabel.Location = new Point(3, 678);
-            modDescriptionLabel.Name = "modDescriptionLabel";
-            modDescriptionLabel.Size = new Size(500, 120);
-            modDescriptionLabel.TabIndex = 1;
+            modDetailsTextBox.BorderStyle = BorderStyle.FixedSingle;
+            modDetailsTextBox.Dock = DockStyle.Fill;
+            modDetailsTextBox.Font = new Font("Segoe UI", 9.75F, FontStyle.Regular, GraphicsUnit.Point);
+            modDetailsTextBox.Location = new Point(3, 681);
+            modDetailsTextBox.Multiline = true;
+            modDetailsTextBox.Name = "modDetailsTextBox";
+            modDetailsTextBox.ReadOnly = true;
+            modDetailsTextBox.ScrollBars = ScrollBars.Vertical;
+            modDetailsTextBox.Size = new Size(500, 114);
+            modDetailsTextBox.TabIndex = 1;
+            modDetailsTextBox.TabStop = false;
+            modDetailsTextBox.Text = "No mod selected.";
             // 
             // modPictureBox
             // 
@@ -388,6 +394,7 @@ namespace ModHearth
             outerTableLayout.ResumeLayout(false);
             rightPanel.ResumeLayout(false);
             modInfoPanel.ResumeLayout(false);
+            modInfoPanel.PerformLayout();
             ((System.ComponentModel.ISupportInitialize)modPictureBox).EndInit();
             ResumeLayout(false);
         }
@@ -405,7 +412,7 @@ namespace ModHearth
         private Button saveButton;
         private TableLayoutPanel modInfoPanel;
         private Label modTitleLabel;
-        private Label modDescriptionLabel;
+        private TextBox modDetailsTextBox;
         private PictureBox modPictureBox;
         private Button newListButton;
         private Button deleteListButton;
